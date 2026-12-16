@@ -55,12 +55,29 @@ function fetchWithTimeout(url, options, ms) {
   return Promise.race([fetch(url, options), timeout]);
 }
 
+// Optional byte target. Preserve configured width; at most three encoding attempts.
+async function compressToTarget(input, useWebp, grayscale, quality, originalSize, maxWidth, targetBytes) {
+  const initialQuality = Math.max(1, Math.min(100, quality));
+  let best = await compress(input, useWebp, grayscale, initialQuality, originalSize, maxWidth);
+  if (best.err || !targetBytes || best.output.length <= targetBytes) return best;
+  const floor = Math.min(initialQuality, 15);
+  let q = initialQuality;
+  for (let attempt = 0; attempt < 2 && best.output.length > targetBytes && q > floor; attempt++) {
+    const next = attempt === 1 ? floor : Math.max(floor, Math.min(q - 1, Math.round(q * targetBytes / best.output.length)));
+    const candidate = await compress(input, useWebp, grayscale, next, originalSize, maxWidth);
+    if (candidate.err) break;
+    if (candidate.output.length < best.output.length) best = candidate;
+    q = next;
+  }
+  return best;
+}
+
 exports.handler = async (e) => {
   if (e.httpMethod === "OPTIONS") {
     return { statusCode: 204, headers: CORS_HEADERS, body: "" };
   }
 
-  let { url: r } = e.queryStringParameters;
+  let { url: r } = e.queryStringParameters || {};
 
   // jpeg:      "1" = use JPEG (client has no WebP), "0" or absent = use WebP
   // bw:        "1" = grayscale, "0" or absent = colour
@@ -69,7 +86,10 @@ exports.handler = async (e) => {
   //            Both accepted so this proxy works with either extension.
   // max_width: downscale images wider than this before compressing, 0 = no limit.
   //            Our extension sends this; original extension does not — safe to ignore.
-  const { jpeg: s, bw: o, quality: q, l, max_width: mw } = e.queryStringParameters;
+  const { jpeg: s, bw: o, quality: q, l, max_width: mw, target_kb: target } = e.queryStringParameters || {};
+  const requestedTarget = Number(target);
+  const targetBytes = Number.isInteger(requestedTarget) && requestedTarget >= 10 && requestedTarget <= 512
+    ? requestedTarget * 1024 : 0;
 
   if (!r) {
     return { statusCode: 200, headers: CORS_HEADERS, body: "bandwidth-hero-proxy" };
@@ -152,11 +172,31 @@ exports.handler = async (e) => {
 
     const originalSize = body.length;
 
+    // Preserve small originals and never send an expanded re-encoding in target mode.
+    function sendOriginal() {
+      return {
+        statusCode: 200,
+        body: body.toString("base64"),
+        isBase64Encoded: true,
+        headers: {
+          ...CORS_HEADERS,
+          ...CACHE_HEADERS,
+          "content-encoding": "identity",
+          "content-type": contentType || "application/octet-stream",
+          "content-length": originalSize,
+          "x-original-size": originalSize,
+          "x-bytes-saved": 0,
+        },
+      };
+    }
+    if (targetBytes && originalSize <= targetBytes) return sendOriginal();
+
     // useWebp doubles as the isTransparent flag: WebP supports transparency so
     // the lower 1024-byte minimum threshold applies in WebP mode, meaning almost
     // all images get compressed. In JPEG mode the higher PNG/GIF threshold applies.
     if (!shouldCompress(contentType, originalSize, useWebp)) {
       console.log("Bypassing compression. Size:", originalSize);
+      if (targetBytes) return sendOriginal();
       return {
         statusCode:      200,
         body:            body.toString("base64"),
@@ -170,14 +210,17 @@ exports.handler = async (e) => {
       };
     }
 
-    const { err, output, headers: compressedHeaders } = await compress(
-      body, useWebp, grayscale, quality, originalSize, maxWidth
-    );
+    const { err, output, headers: compressedHeaders } = targetBytes
+      ? await compressToTarget(body, useWebp, grayscale, quality, originalSize, maxWidth, targetBytes)
+      : await compress(body, useWebp, grayscale, quality, originalSize, maxWidth);
 
     if (err) {
       console.log("Compression failed:", r);
+      if (targetBytes) return sendOriginal();
       throw err;
     }
+
+    if (targetBytes && output.length >= originalSize) return sendOriginal();
 
     console.log(
       `From ${originalSize}, saved: ${((originalSize - output.length) / originalSize * 100).toFixed(1)}%`
