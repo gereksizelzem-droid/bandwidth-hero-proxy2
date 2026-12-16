@@ -24,7 +24,7 @@ const CORS_HEADERS = {
 // so every unique param combination gets its own cache entry.
 // CDN cache hits never invoke this function at all.
 const CACHE_HEADERS = {
-  "Cache-Control": "public, s-maxage=604800, max-age=3600, stale-while-revalidate=86400",
+  "Cache-Control": "public, s-maxage=604800, max-age=604800, stale-while-revalidate=86400",
 };
 
 function isValidUrl(str) {
